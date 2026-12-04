@@ -45,6 +45,8 @@ public class TimeoutStepExecution extends AbstractStepExecutionImpl {
 
     private long timeout;
     private long end = 0;
+    /** Set once the body has finished, so a late activity reset cannot re-arm the timer. */
+    private volatile boolean bodyFinished;
 
     /** Used to track whether this is timing out on inactivity. */
     private final boolean activity;
@@ -135,7 +137,13 @@ public class TimeoutStepExecution extends AbstractStepExecutionImpl {
         }
     }
 
-    private void resetTimer() {
+    private synchronized void resetTimer() {
+        if (bodyFinished) {
+            // An activity tick can still arrive after the body completed; re-arming then would leave a timer
+            // that nothing cancels, and it would later interrupt unrelated steps.
+            LOGGER.fine(() -> "not resetting timer on " + id + " as the body has finished");
+            return;
+        }
         LOGGER.fine(() -> "resetting timer on " + id);
         long now = System.currentTimeMillis();
         end = now + timeout;
@@ -199,9 +207,12 @@ public class TimeoutStepExecution extends AbstractStepExecutionImpl {
 
         @Override
         protected void finished(StepContext context) throws Exception {
-            if (killer != null) {
-                killer.cancel(true);
-                killer = null;
+            synchronized (TimeoutStepExecution.this) {
+                bodyFinished = true;
+                if (killer != null) {
+                    killer.cancel(true);
+                    killer = null;
+                }
             }
         }
 

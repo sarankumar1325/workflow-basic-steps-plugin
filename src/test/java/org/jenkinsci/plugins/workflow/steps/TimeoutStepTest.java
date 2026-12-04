@@ -25,6 +25,7 @@
 package org.jenkinsci.plugins.workflow.steps;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -35,9 +36,11 @@ import hudson.model.Result;
 import hudson.model.StringParameterDefinition;
 import hudson.model.TaskListener;
 import hudson.model.listeners.RunListener;
+import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import jenkins.model.CauseOfInterruption;
 import jenkins.model.InterruptedBuildAction;
@@ -173,6 +176,38 @@ class TimeoutStepTest {
             WorkflowRun b = j.buildAndAssertStatus(Result.ABORTED, p);
             j.assertLogContains("JustHere!", b);
             j.assertLogNotContains("ShouldNot!", b);
+        });
+    }
+
+    @Issue("https://github.com/jenkinsci/workflow-basic-steps-plugin/issues/567")
+    @Test
+    void activityResetAfterBodyCompletedDoesNotRearmTimer() throws Throwable {
+        sessions.then(j -> {
+            WorkflowJob p = j.createProject(WorkflowJob.class, "p");
+            p.setDefinition(new CpsFlowDefinition("""
+                        timeout(time: 5, unit: 'SECONDS', activity: true) {
+                          semaphore 'inside'
+                        }
+                        semaphore 'after'
+                        echo 'finished'
+                        """, true));
+            WorkflowRun b = p.scheduleBuild2(0).waitForStart();
+            SemaphoreStep.waitForStart("inside/1", b);
+            List<TimeoutStepExecution> executions = new CopyOnWriteArrayList<>();
+            StepExecution.acceptAll(TimeoutStepExecution.class, executions::add).get();
+            assertThat(executions, hasSize(1));
+            TimeoutStepExecution execution = executions.get(0);
+            SemaphoreStep.success("inside/1", null);
+            SemaphoreStep.waitForStart("after/1", b);
+            // An activity tick that was already running when the body completed resets the timer late.
+            Method resetTimer = TimeoutStepExecution.class.getDeclaredMethod("resetTimer");
+            resetTimer.setAccessible(true);
+            resetTimer.invoke(execution);
+            // Wait past the timeout and the grace period: a re-armed timer would abort the build by now.
+            Thread.sleep(15_000);
+            SemaphoreStep.success("after/1", null);
+            j.assertBuildStatusSuccess(j.waitForCompletion(b));
+            j.assertLogContains("finished", b);
         });
     }
 
